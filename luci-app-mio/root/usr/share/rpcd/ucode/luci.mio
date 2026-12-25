@@ -17,7 +17,9 @@ const methods = {
 	version: {
 		call: function() {
 			let app = match(command_output('apk list -I luci-app-mio 2>/dev/null'),
-				/^luci-app-mio-([0-9][^[:space:]]*)/);
+				/^luci-app-mio-([0-9][^[:space:]]*)/) ||
+				match(command_output('opkg list-installed luci-app-mio 2>/dev/null'),
+				/^luci-app-mio - ([0-9][^[:space:]]*)/);
 			// mio prints "mio v0.1.0".
 			let core = match(command_output('mio -v 2>&1'),
 				/^mio v([0-9][^[:space:]]*)/);

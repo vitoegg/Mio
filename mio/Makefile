@@ -1,10 +1,10 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=mio
-PKG_VERSION:=0.1.0
+PKG_VERSION:=0.2.0
 PKG_RELEASE:=1
 
-# Built from src/ and released by .github/workflows/mio.yml, which then writes PKG_HASH.
+# Built from src/ and released by .github/workflows/mio.yml.
 PKG_SOURCE:=mio-$(PKG_VERSION)-linux-amd64
 PKG_SOURCE_URL:=https://github.com/vitoegg/Mio/releases/download/v$(PKG_VERSION)
 PKG_HASH:=skip

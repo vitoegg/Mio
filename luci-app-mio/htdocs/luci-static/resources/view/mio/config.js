@@ -186,17 +186,18 @@ return view.extend({
             const node = form.Value.prototype.renderWidget.apply(this, arguments);
             const group = node.querySelector('.control-group');
             const input = node.querySelector('input');
+            const button = group?.querySelector('button');
 
             input?.setAttribute('autocomplete', 'new-password');
             // Overlay the reveal button on the input so the field keeps the same width as the other inputs;
             // keep LuCI's layout if its password widget markup changes.
-            if (!group || !input)
+            if (!group || !input || !button)
                 return node;
 
             group.className = '';
             group.style.cssText = 'position: relative; display: inline-flex;';
             input.style.paddingRight = '2.5rem';
-            group.querySelector('button').style.cssText = 'position: absolute; top: 0; right: 0; bottom: 0; margin: 0; border-top-left-radius: 0; border-bottom-left-radius: 0;';
+            button.style.cssText = 'position: absolute; top: 0; right: 0; bottom: 0; margin: 0; border-top-left-radius: 0; border-bottom-left-radius: 0;';
             return node;
         };
 

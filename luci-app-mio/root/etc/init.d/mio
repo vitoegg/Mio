@@ -25,32 +25,56 @@ validate_section() {
 }
 
 open_port() {
-	local zone
+	local zone zones=""
 
-	# Open the port in the zone that holds the IPv4 default route (wan on a main router, lan on a bypass router).
-	zone=$(. /lib/functions/network.sh && network_find_wan wan && fw4 -q network "$wan") || {
+	# Run network.sh in a subshell so its jshn calls do not clobber procd's active JSON buffer.
+	for zone in $(
+		. /lib/functions/network.sh
+		wan=""
+		wan6=""
+		network_find_wan wan || true
+		network_find_wan6 wan6 || true
+		for iface in $wan $wan6; do
+			fw4 -q network "$iface" 2>/dev/null || true
+		done
+	); do
+		[ -n "$zone" ] || continue
+		case " $zones " in
+			*" $zone "*) continue ;;
+		esac
+		zones="$zones $zone"
+	done
+
+	if [ -z "$zones" ]; then
 		log "Unable to detect the firewall zone; port not opened"
 		return 0
-	}
+	fi
 
 	json_add_array firewall
-	json_add_object ""
-	json_add_string type rule
-	json_add_string name Allow-Mio
-	json_add_string src "$zone"
-	json_add_string proto "tcp udp"
-	json_add_string dest_port "$FIREWALL_PORT"
-	json_add_string target ACCEPT
-	json_close_object
+	for zone in $zones; do
+		json_add_object ""
+		json_add_string type rule
+		json_add_string name Allow-Mio
+		json_add_string src "$zone"
+		json_add_string proto "tcp udp"
+		json_add_string dest_port "$FIREWALL_PORT"
+		json_add_string target ACCEPT
+		json_close_object
+	done
 	json_close_array
 }
 
 start_server() {
+	local tmp
+
 	[ "$2" = 0 ] || {
 		log "Invalid settings"
 		return 1
 	}
-	[ "$enabled" = 1 ] || return 0
+	if [ "$enabled" != 1 ]; then
+		[ "$CHECK_ONLY" = 1 ] || rm -f "$CONF"
+		return 0
+	fi
 
 	json_init
 	json_add_int port "$port"
@@ -60,10 +84,12 @@ start_server() {
 	json_dump | "$PROG" -t -c /dev/stdin -o "$LOG_FILE" || return 1
 	[ "$CHECK_ONLY" = 1 ] && return 0
 
-	(umask 077 && json_dump > "$CONF") && chown mio "$CONF" || {
+	tmp="${CONF}.tmp.$$"
+	if ! { (umask 077 && json_dump > "$tmp") && chown mio "$tmp" && chmod 400 "$tmp" && mv -f "$tmp" "$CONF"; }; then
+		rm -f "$tmp"
 		log "Failed to write $CONF"
 		return 1
-	}
+	fi
 
 	procd_open_instance mio
 	procd_set_param command "$PROG" -c "$CONF" -l "$log_level" -o "$LOG_FILE"
@@ -89,6 +115,10 @@ start_service() {
 	# mio runs as its own user and appends to the log file.
 	mkdir -p "${CONF%/*}" "${LOG_FILE%/*}" && touch "$LOG_FILE" && chmod 600 "$LOG_FILE" && chown mio "$LOG_FILE" || return 1
 	validate_section main start_server
+}
+
+stop_service() {
+	rm -f "$CONF"
 }
 
 reload_service() {

@@ -14,7 +14,7 @@ Shadowsocks 2022 with `obfs=http` (any host). Key: `openssl rand -base64 16` for
 
 ## 🚀 Release
 
-Bump `PKG_VERSION` in `mio/Makefile` → push tag `v<PKG_VERSION>`. CI builds and releases the binary, keeping the latest 3, then commits its hash to `mio/Makefile`; a tag without a new version is skipped.
+Bump `PKG_VERSION` in `mio/Makefile` → push tag `v<PKG_VERSION>`. CI tests, builds, and releases the binary, keeping the latest 3 releases and the latest workflow run.
 
 ## 🙏 Thanks
 

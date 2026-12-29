@@ -40,6 +40,9 @@ msgstr "防火墙放行"
 msgid "Password is required"
 msgstr "请输入密码"
 
+msgid "Port must be an integer between 1024 and 65535"
+msgstr "端口须为 1024 到 65535 之间的整数"
+
 msgid "The key must be %d bytes in base64, e.g. from: openssl rand -base64 %d"
 msgstr "密钥须为 %d 字节的 Base64 编码，可用 openssl rand -base64 %d 生成"
 

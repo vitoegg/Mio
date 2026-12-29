@@ -17,11 +17,6 @@ define Package/luci-app-mio/conffiles
 /etc/config/mio
 endef
 
-define Build/Prepare/luci-app-mio
-	$(SED) "s/^const APP_VERSION = .*/const APP_VERSION = '$(PKG_VERSION)';/" \
-		$(PKG_BUILD_DIR)/htdocs/luci-static/resources/view/mio/config.js
-endef
-
 include $(TOPDIR)/feeds/luci/luci.mk
 
 # call BuildPackage - OpenWrt buildroot signature

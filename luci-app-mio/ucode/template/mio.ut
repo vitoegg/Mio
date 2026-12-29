@@ -1,0 +1,150 @@
+{%
+	import { open, readfile, stat } from 'fs';
+	import { entityencode } from 'html';
+
+	const APP_VER = '{# PKG_VERSION #}' || '?';
+	const LOG_FILE = '/tmp/log/mio.log';
+	const CIPHERS = ['2022-blake3-aes-128-gcm', '2022-blake3-aes-256-gcm', '2022-blake3-chacha20-poly1305'];
+	const KEY_LEN = { '2022-blake3-aes-128-gcm': 16, '2022-blake3-aes-256-gcm': 32, '2022-blake3-chacha20-poly1305': 32 };
+	const KEY_RE = { '16': /^[A-Za-z0-9+\/]{21}[AQgw]==$/, '32': /^[A-Za-z0-9+\/]{42}[AEIMQUYcgkosw048]=$/ };
+
+	const esc = s => entityencode(`${s ?? ''}`, true);
+	const sid = ctx.authsession, ro = (dispatched?.readonly == true);
+	const core_ver = () => trim(readfile('/tmp/mio.ver') ?? '') || trim(readfile('/usr/share/mio/version') ?? '');
+	const is_running = () => { ubus.error(); const r = ubus.call('service', 'list', { name: 'mio' }); return ubus.error() ? null : (r?.mio?.instances?.mio?.running == true); };
+	const get_raw = () => ubus.call('uci', 'get', { ubus_rpc_session: sid, config: 'mio', section: 'main' })?.values;
+	const json_out = (o, code) => { if (code) http.status(code, 'Error'); http.header('Cache-Control', 'no-store'); http.prepare_content('application/json; charset=UTF-8'); print(sprintf('%J', o)); };
+
+	const op = http.formvalue('op');
+	if (op == 's') { json_out({ r: is_running(), v: core_ver() }); return; }
+	if (op == 'l') {
+		http.header('Cache-Control', 'no-store');
+		http.prepare_content('text/plain; charset=UTF-8');
+		const st = stat(LOG_FILE), f = (st?.type == 'file' && st.size > 0) ? open(LOG_FILE, 'r') : null;
+		if (f) {
+			if (st.size > 262144) f.seek(st.size - 262144, 0);
+			let d = f.read('all') ?? ''; f.close();
+			if (st.size > 262144) { const nl = index(d, '\n'); if (nl >= 0) d = substr(d, nl + 1); }
+			print(trim(d));
+		}
+		return;
+	}
+	if (op != null) {
+		if (http.getenv('REQUEST_METHOD') != 'POST') { json_out({ e: 'Method Not Allowed' }, 405); return; }
+		if (ro || http.formvalue('token') != ctx.authtoken) { json_out({ e: 'Forbidden' }, 403); return; }
+		if (op == 'c') { if (stat(LOG_FILE)?.type == 'file') open(LOG_FILE, 'w')?.close(); http.status(204, 'No Content'); return; }
+
+		const v = {
+			enabled: http.formvalue('enabled') == '1' ? '1' : '0',
+			port: trim(`${http.formvalue('port') ?? ''}`),
+			cipher: `${http.formvalue('cipher') ?? ''}`,
+			password: `${http.formvalue('password') ?? ''}`,
+			open_firewall: http.formvalue('open_firewall') == '1' ? '1' : '0',
+			log_level: http.formvalue('log_level') == 'info' ? 'info' : 'warning'
+		};
+		if (!match(v.port, /^[0-9]+$/) || +v.port < 1024 || +v.port > 65535) { json_out({ e: _('Port must be an integer between 1024 and 65535') }, 400); return; }
+		const kl = KEY_LEN[v.cipher];
+		if (!kl) { json_out({ e: 'Invalid cipher' }, 400); return; }
+		if (v.enabled == '1' && !length(v.password)) { json_out({ e: _('Password is required') }, 400); return; }
+		if (v.enabled == '1' && !match(v.password, KEY_RE[`${kl}`])) { json_out({ e: sprintf(_('The key must be %d bytes in base64, e.g. from: openssl rand -base64 %d'), kl, kl) }, 400); return; }
+		v.port = `${+v.port}`;
+
+		const cur = get_raw();
+		if (type(cur) != 'object') {
+			const init = {}; for (let k, val in v) if (val != '') init[k] = val;
+			ubus.call('uci', 'add', { ubus_rpc_session: sid, config: 'mio', type: 'mio', name: 'main', values: init });
+		} else {
+			const set = {}, del = [], force = (op == 'force');
+			for (let k, val in v) if (force || val != `${cur[k] ?? ''}`) { if (val != '') set[k] = val; else if (cur[k] != null) push(del, k); }
+			if (length(keys(set))) ubus.call('uci', 'set', { ubus_rpc_session: sid, config: 'mio', section: 'main', values: set });
+			if (length(del)) ubus.call('uci', 'delete', { ubus_rpc_session: sid, config: 'mio', section: 'main', options: del });
+		}
+
+		json_out({ ok: 1, c: ubus.call('uci', 'changes', { ubus_rpc_session: sid })?.changes ?? {} });
+		return;
+	}
+
+	const raw = get_raw() ?? {}, run = is_running(), cv = core_ver(), dis = ro ? ' disabled' : '';
+	const cfg = {
+		enabled: raw.enabled == '1' ? '1' : '0',
+		port: `${raw.port ?? '6160'}`,
+		cipher: KEY_LEN[raw.cipher] ? raw.cipher : CIPHERS[0],
+		password: `${raw.password ?? ''}`,
+		open_firewall: raw.open_firewall == '1' ? '1' : '0',
+		log_level: raw.log_level == 'info' ? 'info' : 'warning'
+	};
+	const sel = (a, b) => a == b ? ' selected' : '';
+	const toggle = (name, val) => `<select name="${name}" class="cbi-input-select"${dis}><option value="1"${sel(val,'1')}>${esc(_('Enable'))}</option><option value="0"${sel(val,'0')}>${esc(_('Disable'))}</option></select>`;
+	const row = (lbl, fld, last) => `<div class="cbi-value${last ? ' cbi-value-last' : ''}"><label class="cbi-value-title">${esc(lbl)}</label><div class="cbi-value-field">${fld}</div></div>`;
+	const st_c = run == null ? 'gray' : run ? 'green' : 'red', st_t = run == null ? _('Unknown') : run ? _('Running') : _('Not Running');
+
+	const j = replace(sprintf('%J', {
+		u: dispatcher.build_url('admin/vpn/mio'), t: ctx.authtoken, r: run, ro: ro ? 1 : 0, kl: KEY_LEN,
+		tr: [_('Running'), _('Not Running'), _('Unknown'), _('Loading...'), _('No log data'), _('Password is required'), _('The key must be %d bytes in base64, e.g. from: openssl rand -base64 %d'), _('Mio Log'), _('Clear'), _('Close')]
+	}), '</', '<\\/');
+
+	include('header');
+-%}
+<div id="view"><div id="cbi-mio" class="cbi-map">
+<h2 name="content">{{ esc(_('Mio')) }}</h2>
+<div class="cbi-map-descr">{{ esc(_('Shadowsocks server on OpenWrt, helping you access services on your home network from the public internet.')) }}</div>
+<div class="cbi-section"><h3>{{ esc(_('Status')) }}</h3><table style="width:100%;table-layout:fixed;">
+<tr><th style="text-align:center">{{ esc(_('App Version')) }}</th><th style="text-align:center">{{ esc(_('Core Version')) }}</th><th style="text-align:center">{{ esc(_('Running Status')) }}</th><th style="text-align:center">{{ esc(_('Log')) }}</th></tr>
+<tr><td style="text-align:center">{{ esc(APP_VER) }}</td><td style="text-align:center" id="mio-v">{{ esc(cv || _('Unknown')) }}</td><td style="text-align:center"><span id="mio-st" style="font-weight:bold;color:{{ st_c }}">{{ esc(st_t) }}</span></td><td style="text-align:center"><button type="button" id="mio-lb" class="cbi-button cbi-button-neutral">{{ esc(_('View')) }}</button></td></tr>
+</table></div>
+<form id="mio-f" class="cbi-section"><h3>{{ esc(_('Settings')) }}</h3>
+<div id="mio-e" class="alert-message error" hidden></div>
+<div class="cbi-section-node">
+{{ row(_('Service'), toggle('enabled', cfg.enabled)) }}
+{{ row(_('Listen Port'), `<input name="port" type="number" min="1024" max="65535" required class="cbi-input-text" placeholder="6160" value="${esc(cfg.port)}"${dis}>`) }}
+{{ row(_('Cipher'), `<select name="cipher" class="cbi-input-select"${dis}>${join('', map(CIPHERS, c => `<option value="${esc(c)}"${sel(cfg.cipher,c)}>${esc(c)}</option>`))}</select>`) }}
+{{ row(_('Password'), `<div style="position:relative;display:inline-flex;"><input name="password" type="password" class="cbi-input-password" autocomplete="new-password" value="${esc(cfg.password)}" style="padding-right:2.5rem;"${dis}><button type="button" class="cbi-button cbi-button-neutral" title="${esc(_('Reveal/hide password'))}" onclick="const i=this.previousElementSibling;i.type=i.type=='password'?'text':'password'" style="position:absolute;top:0;right:0;bottom:0;margin:0;border-top-left-radius:0;border-bottom-left-radius:0;">∗</button></div>`) }}
+{{ row(_('Allow Through Firewall'), toggle('open_firewall', cfg.open_firewall)) }}
+{{ row(_('Log level'), `<select name="log_level" class="cbi-input-select"${dis}><option value="warning"${sel(cfg.log_level,'warning')}>warning</option><option value="info"${sel(cfg.log_level,'info')}>info</option></select>`, true) }}
+</div></form></div><div id="mio-act" style="min-height:4.5rem"></div></div>
+<script>(()=>{
+const M={{ j }},$=id=>document.getElementById(id),f=$('mio-f'),st=$('mio-st'),err=$('mio-e'),E=L.dom.create.bind(L.dom);
+const RE={16:/^[A-Za-z0-9+/]{21}[AQgw]==$/,32:/^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/};
+let pr=M.r;
+const auth=r=>r.status===403&&r.headers.get('X-LuCI-Login-Required')==='yes'?(location.reload(),1):0;
+const setSt=s=>{if(s===pr)return;pr=s;st.style.color=s==null?'gray':s?'green':'red';st.textContent=s==null?M.tr[2]:s?M.tr[0]:M.tr[1];};
+const pollSt=()=>fetch(M.u+'?op=s',{credentials:'same-origin'}).then(r=>auth(r)?null:r.ok?r.json():null).then(d=>{if(d){setSt(d.r);if(d.v)$('mio-v').textContent=d.v;}}).catch(()=>setSt(null));
+const chkPw=()=>{const p=f.password,n=M.kl[f.cipher.value];p.setCustomValidity(f.enabled.value!=='1'?'':!p.value?M.tr[5]:RE[n].test(p.value)?'':M.tr[6].replace(/%d/g,n));};
+f.oninput=f.onchange=chkPw;
+f.onsubmit=e=>e.preventDefault();
+f.onreset=()=>{f.password.type='password';f.password.setCustomValidity('');err.hidden=true;};
+Promise.all([L.require('view'),L.require('ui'),L.require('poll')]).then(([v,ui,poll])=>{
+	const save=force=>{
+		err.hidden=true;chkPw();if(!f.reportValidity())return Promise.resolve(false);
+		const fd=new URLSearchParams(new FormData(f));fd.set('op',force?'force':'save');fd.set('token',M.t);
+		return fetch(M.u,{method:'POST',credentials:'same-origin',body:fd}).then(async r=>{
+			if(auth(r))return false;const d=await r.json().catch(()=>({}));
+			if(!r.ok||!d.ok){err.textContent=d.e||'Error';err.hidden=false;return false;}
+			for(const el of f.elements)if(el.name){if(el.tagName==='SELECT')for(const o of el.options)o.defaultSelected=o.selected;else el.defaultValue=el.value;}
+			ui.changes.renderChangeIndicator(d.c||{});
+			return true;
+		});
+	};
+	$('mio-act').replaceWith(v.prototype.addFooter.call({
+		handleSave:()=>save(0),
+		handleSaveApply:(_,m)=>save(m!=='0').then(ok=>{if(ok)ui.changes.apply(m=='0');}),
+		handleReset:()=>f.reset()
+	}));
+	poll.add(pollSt,5);
+	$('mio-lb').onclick=()=>{
+		let pl=null;
+		const ta=E('textarea',{'class':'cbi-input-textarea',readonly:'readonly',wrap:'off',style:'width:100%;min-height:240px;font-family:monospace;font-size:12px;resize:vertical;contain:content;'});
+		const showL=t=>{if(pl===t)return;pl=t;const b=ta.scrollTop+ta.clientHeight>=ta.scrollHeight-2;ta.value=t;if(b)ta.scrollTop=ta.scrollHeight;};
+		const loadL=()=>{if(!ta.isConnected)return poll.remove(loadL);return fetch(M.u+'?op=l',{credentials:'same-origin'}).then(r=>auth(r)?null:r.ok?r.text():'Error '+r.status).then(t=>t!=null&&showL(t||M.tr[4]));};
+		ui.showModal(M.tr[7],[
+			E('div',{'class':'cbi-section'},[ta]),
+			E('div',{'class':'button-row'},[
+				E('button',{'class':'cbi-button cbi-button-negative',disabled:M.ro?true:null,click:()=>fetch(M.u,{method:'POST',credentials:'same-origin',body:new URLSearchParams({op:'c',token:M.t})}).then(loadL)},M.tr[8]),
+				E('button',{'class':'cbi-button cbi-button-neutral',click:ui.hideModal},M.tr[9])
+			])
+		]);
+		showL(M.tr[3]);loadL();poll.add(loadL,5);
+	};
+});
+})();</script>
+{% include('footer'); -%}

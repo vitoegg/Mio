@@ -2,8 +2,8 @@
     "admin/vpn/mio": {
         "title": "Mio",
         "action": {
-            "type": "view",
-            "path": "mio/config"
+            "type": "template",
+            "path": "mio"
         },
         "depends": {
             "acl": [

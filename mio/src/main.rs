@@ -1,4 +1,4 @@
-//! mio runs a Shadowsocks 2022 server behind the HTTP obfuscation of simple-obfs and sends all traffic out directly.
+//! mio runs a Shadowsocks 2022 server behind simple-obfs HTTP obfuscation and relays traffic directly.
 
 mod obfs;
 
@@ -9,29 +9,23 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, ErrorKind, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    os::unix::{
-        fs::{FileExt, OpenOptionsExt},
-        io::AsRawFd,
-    },
+    os::fd::{AsRawFd, BorrowedFd},
+    os::unix::fs::{FileExt, OpenOptionsExt},
     process::exit,
-    sync::{
-        Arc, Mutex, PoisonError, RwLock,
-        atomic::{AtomicUsize, Ordering},
-        mpsc::{self, SyncSender},
-    },
-    thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use log::{Level, LevelFilter, Log, Metadata, Record, error, info, warn};
+use lru_time_cache::LruCache;
 use shadowsocks::{
     ServerConfig,
     config::{Mode, ServerType},
     context::{Context, SharedContext},
     crypto::CipherKind,
     dns_resolver::{DnsResolve, DnsResolver},
-    net::{ConnectOpts, TcpSocketOpts, TcpStream as OutboundTcpStream, is_dual_stack_addr},
+    net::{ConnectOpts, TcpStream as OutboundTcpStream, is_dual_stack_addr},
     relay::tcprelay::{ProxyServerStream, utils::copy_encrypted_bidirectional},
 };
 use shadowsocks_service::server::ServerBuilder;
@@ -39,9 +33,9 @@ use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
 use tokio::{
     net::{TcpListener, TcpStream},
     signal::unix::{SignalKind, signal},
-    sync::Semaphore,
+    sync::{OnceCell, Semaphore},
     task::JoinHandle,
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout},
 };
 
 #[global_allocator]
@@ -53,12 +47,12 @@ const VERSION: &str = match option_env!("MIO_VERSION") {
 };
 const USAGE: &str = "usage: mio -c <config> -o <log file> [-l warning|info] [-t]\n       mio -v";
 const MAX_LOG_SIZE: u64 = 128 << 10;
-const TIMEOUT_10S: Duration = Duration::from_secs(10);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const KEEPALIVE: Duration = Duration::from_secs(15);
 
 static TIME_CACHE: Mutex<[(u64, String); 2]> = Mutex::new([(u64::MAX, String::new()), (u64::MAX, String::new())]);
 
-/// Per-second cached timestamp via POSIX strftime (Rust never calls setlocale, so UTC HTTP dates are always English ASCII).
 pub(crate) fn now_cached(utc: bool) -> String {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let idx = usize::from(utc);
@@ -70,10 +64,9 @@ pub(crate) fn now_cached(utc: bool) -> String {
             c"%Y-%m-%d %H:%M:%S"
         };
         let mut buf = [0u8; 64];
-        // SAFETY: gmtime_r/localtime_r fills tm before strftime bounds output to buf.len().
+        // SAFETY: gmtime_r/localtime_r initializes tm; strftime bounds output to buf.len().
         let n = unsafe {
-            let t = secs as _;
-            let mut tm = std::mem::zeroed();
+            let (t, mut tm) = (secs as _, std::mem::zeroed());
             let p = if utc {
                 libc::gmtime_r(&t, &mut tm)
             } else {
@@ -90,14 +83,7 @@ pub(crate) fn now_cached(utc: bool) -> String {
     cache[idx].1.clone()
 }
 
-enum LogMsg {
-    Line(String),
-    Flush(SyncSender<()>),
-}
-struct Logger {
-    tx: SyncSender<LogMsg>,
-    dropped: Arc<AtomicUsize>,
-}
+struct Logger(Mutex<(File, u64)>);
 
 fn log_level(meta: &Metadata) -> Option<Level> {
     let t = meta.target();
@@ -122,20 +108,19 @@ impl Log for Logger {
             _ => "INFO",
         };
         let line = format!("{} [{tag}] {}\n", now_cached(false), record.args());
-        if self.tx.try_send(LogMsg::Line(line)).is_err() {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
+        let mut g = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.0.write_all(line.as_bytes()).is_ok() {
+            g.1 = g.1.saturating_add(line.len() as u64);
+            if g.1 > MAX_LOG_SIZE {
+                g.1 = trim_log(&g.0);
+            }
         }
     }
-    fn flush(&self) {
-        let (tx, rx) = mpsc::sync_channel(0);
-        if self.tx.send(LogMsg::Flush(tx)).is_ok() {
-            _ = rx.recv();
-        }
-    }
+    fn flush(&self) {}
 }
 
 fn trim_log(mut file: &File) -> u64 {
-    // SAFETY: file is an open descriptor for the duration of the flock pair.
+    // SAFETY: file remains open across the flock pair.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return file.metadata().map_or(0, |m| m.len());
     }
@@ -146,8 +131,7 @@ fn trim_log(mut file: &File) -> u64 {
         }
         let mut tail = vec![0; (MAX_LOG_SIZE / 2) as usize];
         let n = file.read_at(&mut tail, size - MAX_LOG_SIZE / 2).unwrap_or(0);
-        let start = tail[..n].iter().position(|&b| b == b'\n').map_or(n, |i| i + 1);
-        let kept = &tail[start..n];
+        let kept = &tail[tail[..n].iter().position(|&b| b == b'\n').map_or(n, |i| i + 1)..n];
         (file.set_len(0).is_ok() && file.write_all(kept).is_ok()).then_some(kept.len() as u64)
     })();
     unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
@@ -155,72 +139,46 @@ fn trim_log(mut file: &File) -> u64 {
 }
 
 fn init_logger(path: &str) -> io::Result<()> {
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .append(true)
         .create(true)
         .mode(0o600)
         .open(path)?;
-    // Warm up timezone while descriptors are free: musl caches the first lookup result.
     now_cached(false);
-    let (tx, rx) = mpsc::sync_channel(256);
-    let dropped = Arc::new(AtomicUsize::new(0));
-    let wd = dropped.clone();
-    thread::Builder::new().name("mio-log".into()).spawn(move || {
-        let mut size = file.metadata().map_or(0, |m| m.len());
-        while let Ok(msg) = rx.recv() {
-            let lost = wd.swap(0, Ordering::Relaxed);
-            if lost > 0 {
-                let s = format!("{} [WARNING] dropped {lost} log lines\n", now_cached(false));
-                if file.write_all(s.as_bytes()).is_ok() {
-                    size = size.saturating_add(s.len() as u64);
-                }
-            }
-            match msg {
-                LogMsg::Line(line) => {
-                    if file.write_all(line.as_bytes()).is_ok() {
-                        size = size.saturating_add(line.len() as u64);
-                    }
-                    if size > MAX_LOG_SIZE {
-                        size = trim_log(&file);
-                    }
-                }
-                LogMsg::Flush(done) => _ = done.send(()),
-            }
-        }
-    })?;
-    log::set_logger(Box::leak(Box::new(Logger { tx, dropped }))).expect("logger set once");
-    log::set_max_level(LevelFilter::Warn);
+    let size = file.metadata().map_or(0, |m| m.len());
+    log::set_logger(Box::leak(Box::new(Logger(Mutex::new((file, size)))))).expect("logger set once");
     Ok(())
 }
 
-#[derive(serde::Deserialize)]
-struct ConfigFile {
-    port: u16,
-    password: String,
-    cipher: String,
-}
-
-fn parse_config(raw: ConfigFile) -> Result<(SocketAddr, String, CipherKind), String> {
-    let method = raw
-        .cipher
+fn parse_config(raw: &str) -> Result<(SocketAddr, String, CipherKind), String> {
+    let mut it = raw.strip_suffix('\n').unwrap_or(raw).split('\n');
+    let (Some(p), Some(c), Some(pw), None) = (it.next(), it.next(), it.next(), it.next()) else {
+        return Err("expected 3 lines: port, cipher, password".into());
+    };
+    let port = p
+        .parse::<u16>()
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or_else(|| format!("invalid port: {p:?}"))?;
+    let method = c
         .parse::<CipherKind>()
         .ok()
         .filter(CipherKind::is_aead_2022)
-        .ok_or_else(|| format!("unsupported cipher: {:?}", raw.cipher))?;
+        .ok_or_else(|| format!("unsupported cipher: {c:?}"))?;
     let size = method.key_len();
-    match STANDARD.decode(&raw.password) {
-        Ok(k) if k.len() == size && STANDARD.encode(&k) == raw.password => Ok((
-            SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), raw.port),
-            raw.password,
+    match STANDARD.decode(pw) {
+        Ok(k) if k.len() == size && STANDARD.encode(&k) == pw => Ok((
+            SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port),
+            pw.to_owned(),
             method,
         )),
         _ => Err(format!("the password of {method} must be a {size}-byte key in base64")),
     }
 }
 
-type DnsEntry = (Arc<[IpAddr]>, Instant);
-struct CachedDns(RwLock<HashMap<String, DnsEntry>>);
+type DnsSlot = Arc<OnceCell<Arc<[IpAddr]>>>;
+struct CachedDns(Mutex<LruCache<String, DnsSlot>>);
 
 impl DnsResolve for CachedDns {
     async fn resolve(&self, addr: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
@@ -232,42 +190,42 @@ impl DnsResolve for CachedDns {
         } else {
             Cow::Borrowed(addr)
         };
-        let now = Instant::now();
-        if let Some((ips, exp)) = self.0.read().unwrap_or_else(PoisonError::into_inner).get(key.as_ref())
-            && *exp > now
-        {
-            return Ok(ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect());
-        }
-        let addrs = timeout(TIMEOUT_10S, tokio::net::lookup_host((key.as_ref(), 0)))
-            .await
-            .map_err(|_| io::Error::new(ErrorKind::TimedOut, format!("dns timeout for {addr}")))??;
-        let mut ips = Vec::new();
-        for a in addrs {
-            if !ips.contains(&a.ip()) {
-                ips.push(a.ip());
-            }
-        }
-        if ips.is_empty() {
-            return Err(io::Error::new(ErrorKind::NotFound, format!("no address for {addr}")));
-        }
-        let out = ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect();
-        let mut cache = self.0.write().unwrap_or_else(PoisonError::into_inner);
-        let now = Instant::now();
-        if cache.len() >= 1024 && !cache.contains_key(key.as_ref()) {
-            cache.retain(|_, (_, exp)| *exp > now);
-            if cache.len() >= 1024
-                && let Some(old) = cache.iter().min_by_key(|(_, (_, e))| *e).map(|(k, _)| k.clone())
+        let cell = {
+            let mut cache = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            match cache
+                .peek(key.as_ref())
+                .filter(|c| c.initialized() || Arc::strong_count(c) > 1)
             {
-                cache.remove(&old);
+                Some(c) => c.clone(),
+                None => {
+                    let c = Arc::new(OnceCell::new());
+                    cache.insert(key.clone().into_owned(), c.clone());
+                    c
+                }
             }
-        }
-        cache.insert(key.into_owned(), (Arc::from(ips), now + Duration::from_secs(60)));
-        Ok(out)
+        };
+        let ips = cell
+            .get_or_try_init(|| async {
+                let addrs = timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((key.as_ref(), 0)))
+                    .await
+                    .map_err(|_| io::Error::new(ErrorKind::TimedOut, format!("dns timeout for {addr}")))??;
+                let mut ips = Vec::new();
+                for a in addrs {
+                    if !ips.contains(&a.ip()) {
+                        ips.push(a.ip());
+                    }
+                }
+                (!ips.is_empty())
+                    .then(|| Arc::from(ips))
+                    .ok_or_else(|| io::Error::new(ErrorKind::NotFound, format!("no address for {addr}")))
+            })
+            .await?;
+        Ok(ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect())
     }
 }
 
 #[cfg(target_os = "linux")]
-fn set_sockopt<S: std::os::fd::AsRawFd, T>(sock: &S, level: libc::c_int, name: libc::c_int, val: T) {
+fn set_sockopt<S: AsRawFd, T>(sock: &S, level: libc::c_int, name: libc::c_int, val: T) {
     // SAFETY: sock is an open descriptor and val is a stack value of matching size.
     unsafe {
         libc::setsockopt(
@@ -275,9 +233,22 @@ fn set_sockopt<S: std::os::fd::AsRawFd, T>(sock: &S, level: libc::c_int, name: l
             level,
             name,
             (&raw const val).cast(),
-            std::mem::size_of::<T>() as libc::socklen_t,
+            size_of::<T>() as libc::socklen_t,
         );
     }
+}
+
+fn tune_tcp<S: AsRawFd>(sock: &S) {
+    // SAFETY: sock remains valid for the lifetime of fd.
+    let fd = unsafe { BorrowedFd::borrow_raw(sock.as_raw_fd()) };
+    let sr = SockRef::from(&fd);
+    _ = sr.set_tcp_nodelay(true);
+    let ka = TcpKeepalive::new().with_time(KEEPALIVE).with_interval(KEEPALIVE);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let ka = ka.with_retries(3);
+    _ = sr.set_tcp_keepalive(&ka);
+    #[cfg(target_os = "linux")]
+    set_sockopt(sock, libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, 45_000 as libc::c_uint);
 }
 
 fn listen_tcp(addr: SocketAddr) -> io::Result<TcpListener> {
@@ -289,19 +260,18 @@ fn listen_tcp(addr: SocketAddr) -> io::Result<TcpListener> {
             sock.set_only_v6(false)?;
         }
         sock.bind(&addr.into())?;
-        sock.listen(1024)?;
+        sock.listen(4096)?;
         #[cfg(target_os = "linux")]
-        set_sockopt(&sock, libc::IPPROTO_TCP, libc::TCP_FASTOPEN, 1024 as libc::c_int);
+        set_sockopt(&sock, libc::IPPROTO_TCP, libc::TCP_FASTOPEN, 4096 as libc::c_int);
         TcpListener::from_std(sock.into())
     };
     match bind(addr) {
-        Ok(l) => Ok(l),
         Err(e) if addr.ip() == IpAddr::V6(Ipv6Addr::UNSPECIFIED) && e.raw_os_error() == Some(libc::EAFNOSUPPORT) => {
             let v4 = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), addr.port());
             warn!("[TCP] IPv6 unavailable, falling back to {v4}");
             bind(v4)
         }
-        Err(e) => Err(e),
+        res => res,
     }
 }
 
@@ -309,22 +279,22 @@ struct HandshakeSlots(Mutex<(usize, HashMap<IpAddr, usize>)>, usize, usize);
 struct HandshakePermit(Arc<HandshakeSlots>, IpAddr);
 
 impl HandshakeSlots {
-    fn acquire(self: &Arc<Self>, ip: IpAddr) -> Result<HandshakePermit, &'static str> {
+    fn acquire(self: &Arc<Self>, ip: IpAddr) -> Option<HandshakePermit> {
         let bucket = match ip {
             IpAddr::V4(v4) => IpAddr::V4(v4),
             IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & !0xffff_ffff_ffff_ffff)),
         };
         let mut s = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if s.0 >= self.1 {
-            return Err("too many handshakes");
+            return None;
         }
         let n = s.1.entry(bucket).or_insert(0);
         if *n >= self.2 {
-            return Err("too many handshakes from peer");
+            return None;
         }
         *n += 1;
         s.0 += 1;
-        Ok(HandshakePermit(self.clone(), bucket))
+        Some(HandshakePermit(self.clone(), bucket))
     }
 }
 
@@ -342,22 +312,21 @@ impl Drop for HandshakePermit {
 }
 
 fn is_transient_accept(err: &io::Error) -> bool {
-    let by_kind = matches!(
+    #[cfg(target_os = "linux")]
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::EPROTO | libc::ENETDOWN | libc::EHOSTDOWN | libc::EHOSTUNREACH | libc::ENETUNREACH)
+    ) {
+        return true;
+    }
+    matches!(
         err.kind(),
         ErrorKind::ConnectionReset
             | ErrorKind::ConnectionAborted
             | ErrorKind::BrokenPipe
             | ErrorKind::NotConnected
             | ErrorKind::Interrupted
-    );
-    #[cfg(target_os = "linux")]
-    let by_os = matches!(
-        err.raw_os_error(),
-        Some(libc::EPROTO | libc::ENETDOWN | libc::EHOSTDOWN | libc::EHOSTUNREACH | libc::ENETUNREACH)
-    );
-    #[cfg(not(target_os = "linux"))]
-    let by_os = false;
-    by_kind || by_os
+    )
 }
 
 struct TcpState {
@@ -375,18 +344,11 @@ async fn serve_tcp(listener: TcpListener, method: CipherKind, key: Box<[u8]>, re
         context: Arc::new(ctx),
         method,
         key,
-        connect: ConnectOpts {
-            tcp: TcpSocketOpts {
-                nodelay: true,
-                keepalive: Some(KEEPALIVE),
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-        connections: Arc::new(Semaphore::new(4096)),
+        connect: ConnectOpts::default(),
+        connections: Arc::new(Semaphore::new(16384)),
     });
-    let slots = Arc::new(HandshakeSlots(Mutex::new((0, HashMap::new())), 256, 16));
-    let (mut delay, mut last_reject, mut suppressed) = (Duration::ZERO, None::<Instant>, 0u64);
+    let slots = Arc::new(HandshakeSlots(Mutex::new((0, HashMap::new())), 1024, 8));
+    let mut delay = Duration::ZERO;
 
     loop {
         let (stream, source) = match listener.accept().await {
@@ -403,60 +365,38 @@ async fn serve_tcp(listener: TcpListener, method: CipherKind, key: Box<[u8]>, re
         };
         delay = Duration::ZERO;
         let source = SocketAddr::new(source.ip().to_canonical(), source.port());
-        match slots.acquire(source.ip()) {
-            Ok(permit) => _ = tokio::spawn(relay_tcp(state.clone(), stream, source, permit)),
-            Err(reason) => {
-                _ = SockRef::from(&stream).set_linger(Some(Duration::ZERO));
-                let now = Instant::now();
-                if last_reject.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5)) {
-                    info!("[TCP] {source} rejected: {reason} (suppressed {suppressed})");
-                    (last_reject, suppressed) = (Some(now), 0);
-                } else {
-                    suppressed += 1;
-                }
-            }
+        if let Some(permit) = slots.acquire(source.ip()) {
+            tokio::spawn(relay_tcp(state.clone(), stream, source, permit));
         }
     }
 }
 
 async fn relay_tcp(state: Arc<TcpState>, stream: TcpStream, source: SocketAddr, permit: HandshakePermit) {
-    let res = timeout(TIMEOUT_10S, async {
-        let mut client = ProxyServerStream::from_stream(
-            state.context.clone(),
-            obfs::accept(stream).await?,
-            state.method,
-            &state.key,
-        );
-        let target = client.handshake().await?;
-        Ok::<_, io::Error>((client, target))
-    })
-    .await;
-    let (mut client, target) = match res {
-        Ok(Ok(v)) => v,
-        Ok(Err(e)) => return info!("[TCP] {source} handshake error: {e}"),
-        Err(_) => return info!("[TCP] {source} handshake error: timed out"),
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let obfs = match timeout(HANDSHAKE_TIMEOUT, obfs::accept(stream)).await {
+        Ok(Ok(o)) => o,
+        Ok(Err((raw, rej))) => return obfs::respond_reject(raw, rej).await,
+        Err(_) => return,
+    };
+    let mut client = ProxyServerStream::from_stream(state.context.clone(), obfs, state.method, &state.key);
+    let target = match timeout(deadline.saturating_duration_since(Instant::now()), client.handshake()).await {
+        Ok(Ok(t)) => t,
+        res => {
+            match res {
+                Ok(Err(e)) => info!("[TCP] {source} handshake error: {e}"),
+                _ => info!("[TCP] {source} handshake error: timed out"),
+            }
+            return obfs::respond_reject(client.into_inner().stream, obfs::Reject::NotFound(false)).await;
+        }
     };
     drop(permit);
-    client.get_ref().disarm_reset();
-    let sock = SockRef::from(&client.get_ref().stream);
-    _ = sock.set_tcp_nodelay(true);
-    let ka = TcpKeepalive::new().with_time(KEEPALIVE).with_interval(KEEPALIVE);
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let ka = ka.with_retries(3);
-    _ = sock.set_tcp_keepalive(&ka);
-    #[cfg(target_os = "linux")]
-    set_sockopt(
-        &client.get_ref().stream,
-        libc::IPPROTO_TCP,
-        libc::TCP_USER_TIMEOUT,
-        45_000 as libc::c_uint,
-    );
+    tune_tcp(&client.get_ref().stream);
 
     let Ok(_conn) = state.connections.clone().try_acquire_owned() else {
         return warn!("[TCP] {source} --> {target} rejected: connection limit reached");
     };
     let mut remote = match timeout(
-        TIMEOUT_10S,
+        CONNECT_TIMEOUT,
         OutboundTcpStream::connect_remote_with_opts(&state.context, &target, &state.connect),
     )
     .await
@@ -465,16 +405,7 @@ async fn relay_tcp(state: Arc<TcpState>, stream: TcpStream, source: SocketAddr, 
         Ok(Err(e)) => return warn!("[TCP] {source} --> {target} error: {e}"),
         Err(_) => return warn!("[TCP] {source} --> {target} error: timed out"),
     };
-    #[cfg(target_os = "linux")]
-    {
-        set_sockopt(&remote, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3 as libc::c_int);
-        set_sockopt(
-            &remote,
-            libc::IPPROTO_TCP,
-            libc::TCP_USER_TIMEOUT,
-            45_000 as libc::c_uint,
-        );
-    }
+    tune_tcp(&remote);
     info!("[TCP] {source} --> {target}");
     _ = copy_encrypted_bidirectional(state.method, &mut client, &mut remote).await;
 }
@@ -491,14 +422,15 @@ async fn start(
         sock.set_only_v6(false)?;
         sock.bind(&addr.into())?;
     }
-    let resolver = Arc::new(DnsResolver::custom_resolver(CachedDns(RwLock::default())));
+    let cache = LruCache::with_expiry_duration_and_capacity(Duration::from_secs(60), 1024);
+    let resolver = Arc::new(DnsResolver::custom_resolver(CachedDns(Mutex::new(cache))));
     let mut server = ServerConfig::new(addr, password, method).map_err(io::Error::other)?;
     let key: Box<[u8]> = server.key().into();
     server.set_mode(Mode::UdpOnly);
     let mut udp = ServerBuilder::new(server);
     udp.set_dns_resolver(resolver.clone());
     udp.set_udp_expiry_duration(Duration::from_secs(60));
-    udp.set_udp_capacity(1024);
+    udp.set_udp_capacity(4096);
     let udp = udp.build().await?;
     Ok((
         addr,
@@ -515,7 +447,6 @@ async fn start(
 
 fn fatal(msg: impl fmt::Display) -> ! {
     error!("{msg}");
-    log::logger().flush();
     exit(1);
 }
 
@@ -551,13 +482,12 @@ fn main() {
         "info" => LevelFilter::Info,
         other => fatal(format!("Invalid log level: {other}")),
     });
-    let (listen, password, method) = std::fs::read(&cfg_path)
+    let (listen, password, method) = std::fs::read_to_string(&cfg_path)
         .map_err(|e| format!("{cfg_path}: {e}"))
-        .and_then(|d| serde_json::from_slice::<ConfigFile>(&d).map_err(|e| e.to_string()))
-        .and_then(parse_config)
+        .and_then(|d| parse_config(&d))
         .unwrap_or_else(|e| fatal(format!("Invalid config: {e}")));
     if test {
-        return log::logger().flush();
+        return;
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -575,21 +505,15 @@ fn main() {
         tokio::select! {
             _ = term.recv() => {}
             _ = int.recv() => {}
-            _ = tcp => { log::logger().flush(); exit(1); }
-            _ = udp => { log::logger().flush(); exit(1); }
+            _ = tcp => exit(1),
+            _ = udp => exit(1),
         }
     });
-    log::logger().flush();
     rt.shutdown_background();
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        pin::Pin,
-        task::{Context, Poll, ready},
-    };
-
     use shadowsocks::{
         context::Context as SsContext,
         relay::{
@@ -599,7 +523,7 @@ mod tests {
         },
     };
     use tokio::{
-        io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+        io::{AsyncReadExt, AsyncWriteExt, duplex},
         net::UdpSocket,
     };
 
@@ -608,90 +532,68 @@ mod tests {
     const KEY: &str = "tZr561EnTV6LPmRm+ONfCw==";
     const METHOD: CipherKind = CipherKind::AEAD2022_BLAKE3_AES_128_GCM;
 
-    struct ObfsClient(TcpStream, Vec<u8>, bool);
-
-    impl AsyncRead for ObfsClient {
-        fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-            let this = self.get_mut();
-            while !this.2 {
-                let mut c = [0; 1024];
-                let mut rb = ReadBuf::new(&mut c);
-                ready!(Pin::new(&mut this.0).poll_read(cx, &mut rb))?;
-                if rb.filled().is_empty() {
-                    return Poll::Ready(Err(ErrorKind::UnexpectedEof.into()));
-                }
-                this.1.extend_from_slice(rb.filled());
-                if let Some(i) = this.1.windows(4).position(|w| w == b"\r\n\r\n") {
-                    this.1.drain(..i + 4);
-                    this.2 = true;
-                }
-            }
-            if this.1.is_empty() {
-                return Pin::new(&mut this.0).poll_read(cx, buf);
-            }
-            let n = this.1.len().min(buf.remaining());
-            buf.put_slice(&this.1[..n]);
-            this.1.drain(..n);
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    impl AsyncWrite for ObfsClient {
-        fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-            Pin::new(&mut self.get_mut().0).poll_write(cx, buf)
-        }
-        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.get_mut().0).poll_flush(cx)
-        }
-        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
-        }
-    }
-
-    async fn obfs_echo(ctx: SharedContext, srv: SocketAddr, cfg: &ServerConfig, dest: Address, data: &[u8]) -> Vec<u8> {
-        let mut s = TcpStream::connect(srv).await.unwrap();
-        s.write_all(b"GET / HTTP/1.1\r\nHost: example.com\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
-            .await
-            .unwrap();
-        let mut c = ProxyClientStream::from_stream(ctx, ObfsClient(s, Vec::new(), false), cfg, dest);
+    async fn obfs_echo(
+        ctx: SharedContext,
+        srv: SocketAddr,
+        cfg: &ServerConfig,
+        dest: Address,
+        data: &[u8],
+    ) -> (Vec<u8>, Vec<u8>) {
+        let head = b"GET / HTTP/1.1\r\nHost: example.com\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+        let (app_io, mut wire_io) = duplex(1 << 20);
+        let mut c = ProxyClientStream::from_stream(ctx, app_io, cfg, dest);
         let first = data.len().min(1000);
         c.write_all(&data[..first]).await.unwrap();
         if first < data.len() {
             c.write_all(&data[first..]).await.unwrap();
         }
         c.shutdown().await.unwrap();
-        let mut out = Vec::new();
-        timeout(Duration::from_secs(5), c.read_to_end(&mut out))
+
+        let mut enc_req = Vec::new();
+        wire_io.read_to_end(&mut enc_req).await.unwrap();
+        let mut raw_tx = head.to_vec();
+        raw_tx.extend_from_slice(&enc_req);
+
+        let mut s = TcpStream::connect(srv).await.unwrap();
+        s.write_all(&raw_tx).await.unwrap();
+        s.shutdown().await.unwrap();
+        let mut raw_rx = Vec::new();
+        timeout(Duration::from_secs(5), s.read_to_end(&mut raw_rx))
             .await
             .unwrap()
             .unwrap();
-        out
+        let body_pos = raw_rx.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        wire_io.write_all(&raw_rx[body_pos..]).await.unwrap();
+        wire_io.shutdown().await.unwrap();
+
+        let mut out = Vec::new();
+        c.read_to_end(&mut out).await.unwrap();
+        (out, raw_tx)
     }
 
     #[test]
     fn unit_config_logger_and_limiter() {
-        let ok = |p: &str, c: &str| {
-            parse_config(ConfigFile {
-                port: 6160,
-                password: p.into(),
-                cipher: c.into(),
-            })
-        };
+        let ok = |port: &str, p: &str, c: &str| parse_config(&format!("{port}\n{c}\n{p}\n"));
         assert_eq!(
-            ok(KEY, "2022-blake3-aes-128-gcm").unwrap().0,
+            ok("6160", KEY, "2022-blake3-aes-128-gcm").unwrap().0,
             "[::]:6160".parse().unwrap()
         );
         let k32 = "VtVaE4cpmqL6LQbWolhOfQm2OAUhZ/l1EXKS5wo5+g4=";
-        assert!(ok(k32, "2022-blake3-chacha20-poly1305").is_ok() && ok(k32, "2022-blake3-aes-256-gcm").is_ok());
-        for (p, c) in [
-            (KEY, "aes-128-gcm"),
-            (KEY, "none"),
-            (KEY, "2022-blake3-aes-256-gcm"),
-            ("tZr561EnTV6LPmRm+ONfCx==", "2022-blake3-aes-128-gcm"),
-            (&format!("{KEY}\n"), "2022-blake3-aes-128-gcm"),
-            ("", "2022-blake3-aes-128-gcm"),
+        assert!(
+            ok("6160", k32, "2022-blake3-chacha20-poly1305").is_ok()
+                && ok("6160", k32, "2022-blake3-aes-256-gcm").is_ok()
+        );
+        for (port, p, c) in [
+            ("0", KEY, "2022-blake3-aes-128-gcm"),
+            ("abc", KEY, "2022-blake3-aes-128-gcm"),
+            ("6160", KEY, "aes-128-gcm"),
+            ("6160", KEY, "none"),
+            ("6160", KEY, "2022-blake3-aes-256-gcm"),
+            ("6160", "tZr561EnTV6LPmRm+ONfCx==", "2022-blake3-aes-128-gcm"),
+            ("6160", &format!("{KEY}\nextra"), "2022-blake3-aes-128-gcm"),
+            ("6160", "", "2022-blake3-aes-128-gcm"),
         ] {
-            assert!(ok(p, c).is_err());
+            assert!(ok(port, p, c).is_err());
         }
 
         let path = std::env::temp_dir().join(format!("mio-log-{}", std::process::id()));
@@ -744,9 +646,9 @@ mod tests {
             "2001:db8:1:2::99".parse().unwrap(),
         );
         let (p1, p2) = (slots.acquire(a).unwrap(), slots.acquire(a).unwrap());
-        assert!(slots.acquire(a).is_err());
+        assert!(slots.acquire(a).is_none());
         let p3 = slots.acquire(b).unwrap();
-        assert!(slots.acquire(b2).is_err());
+        assert!(slots.acquire(b2).is_none());
         drop((p1, p2, p3));
         assert_eq!(slots.0.lock().unwrap().0, 0);
         assert!(is_transient_accept(&io::Error::from(ErrorKind::ConnectionReset)));
@@ -754,7 +656,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn e2e_obfs_tcp_udp_dns_and_limits() {
+    async fn e2e_obfs_anti_probe_tcp_udp_and_limits() {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (mut c, s) = (
             TcpStream::connect(l.local_addr().unwrap()).await.unwrap(),
@@ -763,8 +665,7 @@ mod tests {
         c.write_all(b"GET / HTTP/1.1\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\nfirst")
             .await
             .unwrap();
-        let mut s = obfs::accept(s).await.unwrap();
-        s.disarm_reset();
+        let mut s = obfs::accept(s).await.ok().unwrap();
         let mut first = [0; 5];
         s.read_exact(&mut first).await.unwrap();
         assert_eq!(&first, b"first");
@@ -773,7 +674,7 @@ mod tests {
         let mut resp = String::new();
         c.read_to_string(&mut resp).await.unwrap();
         assert!(
-            resp.starts_with("HTTP/1.1 101 Switching Protocols\r\n")
+            resp.starts_with("HTTP/1.1 101 Switching Protocols\r\nServer: nginx\r\n")
                 && resp.contains("\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n")
                 && resp.ends_with("\r\n\r\nreply")
         );
@@ -796,44 +697,46 @@ mod tests {
         let ctx = SsContext::new_shared(ServerType::Local);
         let payload: Vec<u8> = (0..300_000u32).map(|i| i as u8).collect();
         assert_eq!(
-            obfs_echo(ctx.clone(), addr, &cfg, taddr.into(), &payload).await,
+            obfs_echo(ctx.clone(), addr, &cfg, taddr.into(), &payload).await.0,
             payload
         );
-        assert_eq!(
-            obfs_echo(
-                ctx.clone(),
-                addr,
-                &cfg,
-                Address::DomainNameAddress("localhost".into(), taddr.port()),
-                b"ping"
-            )
-            .await,
-            b"ping"
-        );
+        let (echoed, captured_wire) = obfs_echo(
+            ctx.clone(),
+            addr,
+            &cfg,
+            Address::DomainNameAddress("localhost".into(), taddr.port()),
+            b"ping",
+        )
+        .await;
+        assert_eq!(echoed, b"ping");
 
-        let mut probe = TcpStream::connect(addr).await.unwrap();
-        probe.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
-        probe.write_all(&[7; 100]).await.unwrap();
-        assert_eq!(
-            timeout(Duration::from_secs(5), probe.read(&mut [0; 64]))
-                .await
-                .unwrap()
-                .unwrap_err()
-                .kind(),
-            ErrorKind::ConnectionReset
-        );
+        for (req, expected_status, has_body) in [
+            (&b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"[..], "HTTP/1.1 404 Not Found\r\nServer: nginx\r\n", true),
+            (&b"HEAD / HTTP/1.1\r\nHost: example.com\r\n\r\n"[..], "HTTP/1.1 404 Not Found\r\nServer: nginx\r\n", false),
+            (&b"\x16\x03\x01\x00\xa5clienthello"[..], "HTTP/1.1 400 Bad Request\r\nServer: nginx\r\n", true),
+            (
+                &b"GET / HTTP/1.1\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07"[..],
+                "HTTP/1.1 404 Not Found\r\nServer: nginx\r\n",
+                true,
+            ),
+            (captured_wire.as_slice(), "HTTP/1.1 404 Not Found\r\nServer: nginx\r\n", true),
+        ] {
+            let mut probe = TcpStream::connect(addr).await.unwrap();
+            probe.write_all(req).await.unwrap();
+            let mut out = String::new();
+            timeout(Duration::from_secs(2), probe.read_to_string(&mut out)).await.unwrap().unwrap();
+            assert!(out.starts_with(expected_status), "unexpected response: {out}");
+            assert_eq!(out.contains("<html>"), has_body);
+        }
 
         let mut idle = Vec::new();
-        for _ in 0..16 {
+        for _ in 0..8 {
             idle.push(TcpStream::connect(addr).await.unwrap());
         }
         sleep(Duration::from_millis(50)).await;
-        match TcpStream::connect(addr).await {
-            Ok(mut extra) => {
-                let res = timeout(Duration::from_secs(2), extra.read(&mut [0; 16])).await.unwrap();
-                assert!(matches!(res, Ok(0)) || matches!(res, Err(ref e) if e.kind() == ErrorKind::ConnectionReset));
-            }
-            Err(e) => assert_eq!(e.kind(), ErrorKind::ConnectionReset),
+        if let Ok(mut extra) = TcpStream::connect(addr).await {
+            let res = timeout(Duration::from_secs(2), extra.read(&mut [0; 16])).await.unwrap();
+            assert!(matches!(res, Ok(0)) || matches!(res, Err(ref e) if e.kind() == ErrorKind::ConnectionReset));
         }
         drop(idle);
 

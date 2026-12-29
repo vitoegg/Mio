@@ -10,7 +10,7 @@
 
 Shadowsocks 2022 with `obfs=http` (any host). Key: `openssl rand -base64 16` for `2022-blake3-aes-128-gcm`, `openssl rand -base64 32` for the others.
 
-💡 TCP Fast Open: `net.ipv4.tcp_fastopen=3` in a file under `/etc/sysctl.d/`.
+💡 Sysctl (`/etc/sysctl.d/`): `net.ipv4.tcp_fastopen=3`; for 10GbE gateways raise `net.core.rmem_max` and `net.core.wmem_max` to `16777216`, and `net.ipv4.tcp_rmem` / `net.ipv4.tcp_wmem` max to `33554432`.
 
 ## 🚀 Release
 

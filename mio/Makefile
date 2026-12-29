@@ -40,8 +40,9 @@ endef
 Build/Compile:=
 
 define Package/mio/install
-	$(INSTALL_DIR) $(1)/usr/bin
+	$(INSTALL_DIR) $(1)/usr/bin $(1)/usr/share/mio
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/mio $(1)/usr/bin/mio
+	printf '%s\n' '$(PKG_VERSION)' > $(1)/usr/share/mio/version
 endef
 
 $(eval $(call BuildPackage,mio))

@@ -1,157 +1,173 @@
-//! HTTP obfuscation of simple-obfs: lazy RFC 6455 101 response coalesced with the first payload write.
+//! HTTP obfuscation of simple-obfs: Nginx-identical probe rejection and zero-copy payload handoff.
 
 use std::{
     io::{self, IoSlice, Write},
     pin::Pin,
-    sync::{
-        LazyLock,
-        atomic::{AtomicBool, Ordering},
-    },
     task::{Context, Poll, ready},
     time::Duration,
 };
 
-use aws_lc_rs::{digest, rand};
+use aws_lc_rs::digest;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use bytes::{Buf, BytesMut};
-use socket2::SockRef;
+use bytes::{Buf, Bytes, BytesMut};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::TcpStream,
+    time::timeout,
 };
 
 const MAX_HEAD: usize = 8 << 10;
+const MAX_LINE: usize = 2 << 10;
 const KEY_LEN: usize = 24;
 
-static NGINX_VER: LazyLock<String> = LazyLock::new(|| {
-    let mut b = [0u8; 2];
-    rand::fill(&mut b).expect("system rng");
-    format!("1.{}.{}", 20 + b[0] % 8, b[1] % 4)
-});
-
-enum Resp {
-    Pending(Option<[u8; KEY_LEN]>),
-    Writing(Vec<u8>, usize),
-    Sent,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reject {
+    Silent,
+    BadRequest,
+    NotFound(bool),
 }
 
 pub struct ObfsStream {
     pub(crate) stream: TcpStream,
-    early: BytesMut,
-    resp: Resp,
-    reset_on_drop: AtomicBool,
+    rbuf: BytesMut,
+    key: Option<[u8; KEY_LEN]>,
+    resp: Bytes,
 }
 
-impl Drop for ObfsStream {
-    fn drop(&mut self) {
-        if *self.reset_on_drop.get_mut() {
-            _ = SockRef::from(&self.stream).set_linger(Some(Duration::ZERO));
-        }
-    }
-}
-
-pub async fn accept(stream: TcpStream) -> io::Result<ObfsStream> {
-    let mut obfs = ObfsStream {
-        stream,
-        early: BytesMut::new(),
-        resp: Resp::Pending(None),
-        reset_on_drop: AtomicBool::new(true),
-    };
-    let mut head = BytesMut::with_capacity(2048);
+pub async fn accept(mut stream: TcpStream) -> Result<ObfsStream, (TcpStream, Reject)> {
+    let mut rbuf = BytesMut::with_capacity(MAX_LINE);
     let end = loop {
-        if head.len() >= MAX_HEAD {
-            return Err(io::Error::other("request head too large"));
+        if rbuf.len() >= MAX_HEAD {
+            return Err((stream, Reject::BadRequest));
         }
-        let rem = MAX_HEAD - head.len();
-        if head.capacity() == head.len() {
-            head.reserve(rem.min(head.len()));
+        let rem = MAX_HEAD - rbuf.len();
+        if rbuf.capacity() == rbuf.len() {
+            rbuf.reserve(rem.min(MAX_LINE));
         }
-        let from = head.len().saturating_sub(3);
-        if (&mut obfs.stream).take(rem as u64).read_buf(&mut head).await? == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
+        let from = rbuf.len().saturating_sub(3);
+        if !matches!((&mut stream).take(rem as u64).read_buf(&mut rbuf).await, Ok(n) if n > 0) {
+            return Err((stream, Reject::Silent));
         }
-        if let Some(i) = head[from..].windows(4).position(|w| w == b"\r\n\r\n") {
+        let check = rbuf.iter().position(|&b| b == b'\n').unwrap_or(rbuf.len());
+        let line = rbuf[..check].strip_suffix(b"\r").unwrap_or(&rbuf[..check]);
+        if !rbuf[0].is_ascii_uppercase() || check > MAX_LINE || !line.iter().all(|&b| (0x20..=0x7e).contains(&b)) {
+            return Err((stream, Reject::BadRequest));
+        }
+        if let Some(i) = rbuf[from..].windows(4).position(|w| w == b"\r\n\r\n") {
             break from + i + 4;
         }
     };
-    obfs.early = BytesMut::from(&head[end..]);
-    obfs.resp = Resp::Pending(head[..end].split(|&b| b == b'\n').find_map(|line| {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        let (name, val) = line.split_at(line.iter().position(|&b| b == b':')?);
-        let key = val[1..].trim_ascii();
-        (name.trim_ascii().eq_ignore_ascii_case(b"sec-websocket-key")
-            && key.len() == KEY_LEN
-            && key.iter().all(u8::is_ascii_graphic))
-        .then(|| key.try_into().ok())
-        .flatten()
-    }));
-    Ok(obfs)
+
+    match parse_head(&rbuf[..end - 4]) {
+        Ok(key) => {
+            rbuf.advance(end);
+            Ok(ObfsStream {
+                stream,
+                rbuf,
+                key: Some(key),
+                resp: Bytes::new(),
+            })
+        }
+        Err(rej) => Err((stream, rej)),
+    }
 }
 
-fn upgrade_response(key: Option<[u8; KEY_LEN]>) -> Vec<u8> {
-    let key = key.unwrap_or_else(|| {
-        let (mut raw, mut enc) = ([0u8; 16], [0u8; KEY_LEN]);
-        rand::fill(&mut raw).expect("system rng");
-        _ = STANDARD.encode_slice(raw, &mut enc);
-        enc
-    });
+fn parse_head(head: &[u8]) -> Result<[u8; KEY_LEN], Reject> {
+    let mut lines = head.split(|&b| b == b'\n');
+    let req = lines.next().unwrap_or_default();
+    let mut p = req.strip_suffix(b"\r").unwrap_or(req).splitn(3, |&b| b == b' ');
+    let (Some(m), Some(t), Some(v)) = (p.next(), p.next(), p.next()) else {
+        return Err(Reject::BadRequest);
+    };
+    let ok_t = !t.is_empty() && (t[0] == b'/' || t == b"*" || t.starts_with(b"http://"));
+    if m.is_empty() || !m.iter().all(u8::is_ascii_uppercase) || !ok_t || !matches!(v, b"HTTP/1.1" | b"HTTP/1.0") {
+        return Err(Reject::BadRequest);
+    }
+    let mut ws_key = None;
+    for raw in lines {
+        let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+        let i = line.iter().position(|&b| b == b':').ok_or(Reject::BadRequest)?;
+        let (name, val) = (&line[..i], line[i + 1..].trim_ascii());
+        if name.is_empty() || name.iter().any(|&b| b <= b' ' || b == 0x7f) {
+            return Err(Reject::BadRequest);
+        }
+        if name.eq_ignore_ascii_case(b"sec-websocket-key")
+            && val.len() == KEY_LEN
+            && val.iter().all(u8::is_ascii_graphic)
+        {
+            ws_key = val.try_into().ok();
+        }
+    }
+    if m == b"HEAD" {
+        return Err(Reject::NotFound(true));
+    }
+    (m == b"GET" && v == b"HTTP/1.1")
+        .then_some(ws_key)
+        .flatten()
+        .ok_or(Reject::NotFound(false))
+}
+
+pub async fn respond_reject(mut stream: TcpStream, reject: Reject) {
+    let (status, head_only) = match reject {
+        Reject::Silent => return,
+        Reject::BadRequest => ("400 Bad Request", false),
+        Reject::NotFound(h) => ("404 Not Found", h),
+    };
+    let body = format!(
+        "<html>\r\n<head><title>{status}</title></head>\r\n<body>\r\n<center><h1>{status}</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n"
+    );
+    let mut out = Vec::with_capacity(320);
+    _ = write!(
+        out,
+        "HTTP/1.1 {status}\r\nServer: nginx\r\nDate: {}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        crate::now_cached(true),
+        body.len(),
+    );
+    if !head_only {
+        out.extend_from_slice(body.as_bytes());
+    }
+    if timeout(Duration::from_secs(2), async {
+        stream.write_all(&out).await?;
+        stream.shutdown().await
+    })
+    .await
+    .is_ok()
+    {
+        _ = timeout(Duration::from_millis(200), async {
+            let (mut sink, mut n_total) = ([0u8; 2048], 0);
+            while n_total < 16 << 10 && matches!(stream.read(&mut sink).await, Ok(n) if n > 0 && { n_total += n; true })
+            {
+            }
+        })
+        .await;
+    }
+}
+
+fn upgrade_response(key: [u8; KEY_LEN]) -> Bytes {
     let mut sha1 = digest::Context::new(&digest::SHA1_FOR_LEGACY_USE_ONLY);
     sha1.update(&key);
     sha1.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
     let mut accept = [0u8; 28];
     _ = STANDARD.encode_slice(sha1.finish().as_ref(), &mut accept);
-    let mut out = Vec::with_capacity(224);
-    _ = write!(
-        out,
-        "HTTP/1.1 101 Switching Protocols\r\nServer: nginx/{}\r\nDate: {}\r\nConnection: upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {}\r\n\r\n",
-        *NGINX_VER,
+    format!(
+        "HTTP/1.1 101 Switching Protocols\r\nServer: nginx\r\nDate: {}\r\nConnection: upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {}\r\n\r\n",
         crate::now_cached(true),
         std::str::from_utf8(&accept).unwrap_or_default(),
-    );
-    out
-}
-
-impl ObfsStream {
-    pub fn disarm_reset(&self) {
-        self.reset_on_drop.store(false, Ordering::Relaxed);
-    }
-
-    fn poll_response(&mut self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
-        if let Resp::Pending(key) = self.resp {
-            self.resp = Resp::Writing(upgrade_response(key), 0);
-        }
-        loop {
-            let Resp::Writing(resp, pos) = &mut self.resp else {
-                return Poll::Ready(Ok(0));
-            };
-            let rest = &resp[*pos..];
-            let n =
-                ready!(Pin::new(&mut self.stream).poll_write_vectored(cx, &[IoSlice::new(rest), IoSlice::new(data)]))?;
-            if n == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
-            }
-            if n < rest.len() {
-                *pos += n;
-                continue;
-            }
-            let written = n - rest.len();
-            self.resp = Resp::Sent;
-            return Poll::Ready(Ok(written));
-        }
-    }
+    )
+    .into()
 }
 
 impl AsyncRead for ObfsStream {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.early.is_empty() {
+        if this.rbuf.is_empty() {
             return Pin::new(&mut this.stream).poll_read(cx, buf);
         }
-        let n = this.early.len().min(buf.remaining());
-        buf.put_slice(&this.early[..n]);
-        this.early.advance(n);
-        if this.early.is_empty() {
-            this.early = BytesMut::new();
+        let n = this.rbuf.len().min(buf.remaining());
+        buf.put_slice(&this.rbuf[..n]);
+        this.rbuf.advance(n);
+        if this.rbuf.is_empty() {
+            this.rbuf = BytesMut::new();
         }
         Poll::Ready(Ok(()))
     }
@@ -160,11 +176,24 @@ impl AsyncRead for ObfsStream {
 impl AsyncWrite for ObfsStream {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if !matches!(this.resp, Resp::Sent) {
-            let n = ready!(this.poll_response(cx, buf))?;
-            if n > 0 || buf.is_empty() {
-                return Poll::Ready(Ok(n));
+        if let Some(key) = this.key.take() {
+            this.resp = upgrade_response(key);
+        }
+        while !this.resp.is_empty() {
+            let slices = [IoSlice::new(&this.resp), IoSlice::new(buf)];
+            let n = ready!(Pin::new(&mut this.stream).poll_write_vectored(cx, &slices))?;
+            if n == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
             }
+            if n >= this.resp.len() {
+                let written = n - this.resp.len();
+                this.resp = Bytes::new();
+                if written > 0 || buf.is_empty() {
+                    return Poll::Ready(Ok(written));
+                }
+                break;
+            }
+            this.resp.advance(n);
         }
         Pin::new(&mut this.stream).poll_write(cx, buf)
     }
@@ -173,11 +202,10 @@ impl AsyncWrite for ObfsStream {
         Pin::new(&mut self.get_mut().stream).poll_flush(cx)
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        if !matches!(this.resp, Resp::Sent) {
-            ready!(this.poll_response(cx, &[]))?;
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.key.is_some() || !self.resp.is_empty() {
+            ready!(self.as_mut().poll_write(cx, &[]))?;
         }
-        Pin::new(&mut this.stream).poll_shutdown(cx)
+        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
     }
 }

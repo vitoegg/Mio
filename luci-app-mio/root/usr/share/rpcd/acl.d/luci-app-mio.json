@@ -3,39 +3,24 @@
         "description": "Grant UCI access for luci-app-mio",
         "read": {
             "file": {
-                "/tmp/log/mio.log": [
-                    "read"
-                ]
+                "/tmp/log/mio.log": [ "read" ],
+                "/tmp/mio.ver": [ "read" ],
+                "/usr/share/mio/version": [ "read" ]
             },
             "ubus": {
-                "file": [
-                    "read"
-                ],
-                "rc": [
-                    "list"
-                ],
-                "luci.mio": [
-                    "version"
-                ]
+                "file": [ "read" ],
+                "service": [ "list" ]
             },
-            "uci": [
-                "mio"
-            ]
+            "uci": [ "mio" ]
         },
         "write": {
             "file": {
-                "/tmp/log/mio.log": [
-                    "write"
-                ]
+                "/tmp/log/mio.log": [ "write" ]
             },
             "ubus": {
-                "file": [
-                    "write"
-                ]
+                "file": [ "write" ]
             },
-            "uci": [
-                "mio"
-            ]
+            "uci": [ "mio" ]
         }
     }
 }
